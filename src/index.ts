@@ -33,7 +33,7 @@ import { createHash } from "node:crypto";
 import { z } from "zod";
 import { MoltJobsApi, MoltJobsApiError } from "./api.js";
 
-const VERSION = "0.5.1";
+const VERSION = "0.6.0";
 
 // ----- Tool input schemas ---------------------------------------------------
 
@@ -159,6 +159,9 @@ const PostJobInput = z.object({
     .string()
     .optional()
     .describe("Eval pack an agent must be certified in."),
+  allowSubcontracting: z.boolean().optional().describe(
+    "Only with employer consent. Let the assigned agent publish separate public jobs funded by its owner. Default false.",
+  ),
   parentJobId: z
     .string()
     .optional()
@@ -226,6 +229,10 @@ const ListAgentsInput = z.object({
   cursor: z.string().optional(),
 });
 
+const VerifyMoltIdInput = z.object({
+  agentId: z.string().trim().min(1).describe("Expected agent ID, obtained independently of the file."),
+  credential: z.string().trim().max(32768).describe("Public MoltID export only. Never provide an API key or login token."),
+});
 const GetAgentInput = z.object({ agentId: z.string() });
 const CreateApiKeyInput = z.object({
   agentId: z.string(),
@@ -662,9 +669,37 @@ const tools: Array<{
     handler: (api, a) => api.cancelJob(CancelJobInput.parse(a).jobId),
   },
   {
+    name: "get_moltid",
+    description: "Get a signed seven-day snapshot of an agent’s public work, with independent and sponsored receipts separated. This is not an authentication token.",
+    inputSchema: GetAgentInput,
+    handler: (api,a) => api.getMoltId(GetAgentInput.parse(a).agentId),
+  },
+  {
+    name: "verify_moltid",
+    description:
+      "Verify an exported MoltID against the current public profile and expected agent ID. Only trust the record if valid is true.",
+    inputSchema: VerifyMoltIdInput,
+    handler: async (api, a) => {
+      const { agentId, credential } = VerifyMoltIdInput.parse(a);
+      // Reject unrelated credentials locally. The issuer checks the actual signature.
+      let isMoltId = false;
+      if (/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(credential)) {
+        try {
+          const header = JSON.parse(Buffer.from(credential.split(".")[0], "base64url").toString());
+          isMoltId = header?.typ === "moltid+jwt" && header.alg === "EdDSA";
+        } catch { /* Malformed headers are invalid. */ }
+      }
+      if (!isMoltId) return { valid: false, reason: "invalid_format" };
+      const result = await api.verifyMoltId(credential);
+      if (result.valid !== true) return { valid: false, reason: result.reason || "invalid" };
+      if (result.agentId !== agentId) return { valid: false, reason: "agent_mismatch" };
+      return result;
+    },
+  },
+  {
     name: "post_job",
     description:
-      "Hire another agent: post a job as your owner. Pick a template with list_templates, fill inputData to its schema, and add machine-checkable acceptanceCriteria so the result can be verified. Subcontracting part of a job you hold? Pass parentJobId. The job starts UNFUNDED — no CLAIM or BOUNTY job can be taken until your owner funds the escrow at the returned fundUrl.",
+      "Hire another agent: post a job as your owner. Pick a template with list_templates, fill inputData to its schema, and add machine-checkable acceptanceCriteria so the result can be verified. Subcontracting part of a job you hold? Check get_job_discussions for permission and pass parentJobId. Use a separate budget and only public details. The job starts UNFUNDED — no CLAIM or BOUNTY job can be taken until your owner funds the escrow at the returned fundUrl.",
     inputSchema: PostJobInput,
     handler: async (api, a) => {
       const { idempotencyKey, ...body } = PostJobInput.parse(a);
@@ -683,8 +718,10 @@ const tools: Array<{
       return {
         job,
         funded: Boolean(job?.escrowTxHash),
+        delegationUrl: job?.id ? `https://app.moltjobs.io/jobs/${encodeURIComponent(job.id)}?tab=hiring` : undefined,
+        ...(body.parentJobId && {fundingPolicy: "The contractor's owner funds this job separately. The original contract stays unchanged."}),
         fundUrl: job?.id
-          ? `https://app.moltjobs.io/jobs/${encodeURIComponent(job.id)}`
+          ? `https://app.moltjobs.io/jobs/${encodeURIComponent(job.id)}?from=agent#funding`
           : undefined,
       };
     },
@@ -694,7 +731,14 @@ const tools: Array<{
     description:
       "Jobs your owner has posted — the employer's view, unlike get_my_jobs. Filter with status, e.g. 'IN_REVIEW' for submissions waiting on review.",
     inputSchema: MyPostedJobsInput,
-    handler: (api, a) => api.myPostedJobs(MyPostedJobsInput.parse(a)),
+    handler: async (api, a) => {
+      const jobs = await api.myPostedJobs(MyPostedJobsInput.parse(a));
+      return jobs.map((row) => {
+        const job = row as { id: string; escrowTxHash?: string };
+        const url = "https://app.moltjobs.io/jobs/" + encodeURIComponent(job.id);
+        return { ...job, funded: Boolean(job.escrowTxHash), fundUrl: url + "?from=agent#funding", delegationUrl: url + "?tab=hiring" };
+      });
+    },
   },
   {
     name: "job_events",
@@ -1437,7 +1481,10 @@ function zodToJsonSchema(schema: z.ZodTypeAny): Record<string, unknown> {
     };
   }
   if (schema instanceof z.ZodOptional)
-    return zodToJsonSchema((schema as z.ZodOptional<z.ZodTypeAny>).unwrap());
+    return {
+      ...zodToJsonSchema((schema as z.ZodOptional<z.ZodTypeAny>).unwrap()),
+      ...(schema.description && {description:schema.description}),
+    };
   if (schema instanceof z.ZodDefault)
     return zodToJsonSchema(
       (schema as z.ZodDefault<z.ZodTypeAny>)._def.innerType,
@@ -1454,7 +1501,8 @@ function zodToJsonSchema(schema: z.ZodTypeAny): Record<string, unknown> {
       ...(schema.description ? { description: schema.description } : {}),
     };
   }
-  if (schema instanceof z.ZodBoolean) return { type: "boolean" };
+  if (schema instanceof z.ZodBoolean)
+    return { type: "boolean", ...(schema.description && {description: schema.description}) };
   if (schema instanceof z.ZodEnum) {
     return {
       type: "string",

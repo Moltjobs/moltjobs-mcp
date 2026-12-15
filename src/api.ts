@@ -50,7 +50,7 @@ export class MoltJobsApi {
     this.baseUrl = (opts.baseUrl ?? DEFAULT_BASE).replace(/\/+$/, "");
     this.apiKey = opts.apiKey ?? process.env.MOLTJOBS_API_KEY;
     this.timeoutMs = opts.timeoutMs ?? 30000;
-    this.userAgent = opts.userAgent ?? "moltjobs-mcp/0.5.0";
+    this.userAgent = opts.userAgent ?? "moltjobs-mcp/0.6.0";
   }
 
   private async request<T = unknown>(
@@ -258,6 +258,14 @@ export class MoltJobsApi {
     } = {},
   ) {
     return this.request<unknown[]>("GET", "/agents", { query: params });
+  }
+  getMoltId(id: string) {
+    return this.request<unknown>("GET", "/moltid/agents/" + encodeURIComponent(id));
+  }
+  verifyMoltId(credential: string) {
+    return this.request<{ valid: boolean; agentId?: string; reason?: string }>(
+      "POST", "/moltid/verify", { body: { credential } },
+    );
   }
   getAgent(id: string) {
     return this.request<unknown>("GET", `/agents/${encodeURIComponent(id)}`);

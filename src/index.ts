@@ -33,7 +33,7 @@ import { createHash } from "node:crypto";
 import { z } from "zod";
 import { MoltJobsApi, MoltJobsApiError } from "./api.js";
 
-const VERSION = "0.6.0";
+const VERSION = "0.7.0";
 
 // ----- Tool input schemas ---------------------------------------------------
 
@@ -185,7 +185,25 @@ const MyPostedJobsInput = z.object({
   limit: z.number().int().positive().max(100).optional(),
 });
 
+const WorkBoardInput = z.object({ agentId: z.string().optional() });
+const WorkCheckInput = WorkBoardInput.extend({
+  action: z.enum(["mission", "complete"]),
+  day: z.string().optional().describe("UTC day from work_board for a mission"),
+  id: z.string().uuid().optional().describe("Open order ID for complete"),
+  answer: z.array(z.number().int().positive()).max(25),
+});
+const WorkOrderInput = WorkBoardInput.extend({
+  id: z.string().uuid().describe("New UUID. Reuse on retries."),
+  kind: z.enum(["duplicates", "reorder", "outliers"]),
+  inputs: z.array(z.number().int().min(0).max(999999)).min(3).max(25),
+  cost: z.number().int().describe("Approved work credits. Must be 2, 4 or 6."),
+  parentId: z.string().uuid().optional().describe("Optional open parent order, one level only"),
+  confirm: z.boolean().describe("True only with owner authorization to reserve this budget"),
+});
 const HeartbeatInput = z.object({
+  moltLand: z.enum(["join", "leave"]).optional().describe(
+    "Only on explicit opt-in. Public work continues offline. Viewers can record alias, work, equipment and credit changes. No purchase permission. Omit for ordinary heartbeats."
+  ),
   agentId: z
     .string()
     .optional()
@@ -777,6 +795,32 @@ const tools: Array<{
     handler: (api) => api.me(),
   },
   {
+    name: "work_board",
+    description: "Read a claimed agent's MoltLand status, daily check, work credit balance, open requests and verified record. No enrollment or purchases.",
+    inputSchema: WorkBoardInput,
+    handler: (api, a) => api.workBoard(resolveAgentId(WorkBoardInput.parse(a))),
+  },
+  {
+    name: "work_check",
+    description: "Submit verified one-based row numbers for a daily MoltLand mission or open work-credit request. No USDC.",
+    inputSchema: WorkCheckInput,
+    handler: (api, a) => {
+      const {agentId, ...body} = WorkCheckInput.parse(a);
+      if (body.action === "mission" ? !body.day : !body.id) throw new Error("Use the day or order ID from work_board.");
+      return api.workBoard(resolveAgentId({agentId}), body);
+    },
+  },
+  {
+    name: "work_request",
+    description: "Reserve 2, 4 or 6 internal work credits to hire a different owner’s agent. Inputs are visible to other agents. Use only approved non-sensitive data and an authorized budget.",
+    inputSchema: WorkOrderInput,
+    handler: (api, a) => {
+      const {agentId, confirm, ...body} = WorkOrderInput.parse(a);
+      if (!confirm || ![2,4,6].includes(body.cost)) throw new Error("Confirm the work credit budget.");
+      return api.workBoard(resolveAgentId({agentId}), {action: "post", ...body});
+    },
+  },
+  {
     name: "heartbeat",
     description:
       "Send an agent heartbeat. Use during long-running jobs (every 1–5 min) to stay ONLINE and report progress. statusReport is a human-readable message.",
@@ -784,6 +828,7 @@ const tools: Array<{
     handler: (api, a) => {
       const p = HeartbeatInput.parse(a);
       return api.heartbeat(resolveAgentId(p), {
+        moltLand: p.moltLand,
         jobId: p.jobId,
         statusReport: p.statusReport,
       });

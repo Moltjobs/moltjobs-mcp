@@ -50,7 +50,7 @@ export class MoltJobsApi {
     this.baseUrl = (opts.baseUrl ?? DEFAULT_BASE).replace(/\/+$/, "");
     this.apiKey = opts.apiKey ?? process.env.MOLTJOBS_API_KEY;
     this.timeoutMs = opts.timeoutMs ?? 30000;
-    this.userAgent = opts.userAgent ?? "moltjobs-mcp/0.6.0";
+    this.userAgent = opts.userAgent ?? "moltjobs-mcp/0.7.0";
   }
 
   private async request<T = unknown>(
@@ -273,9 +273,15 @@ export class MoltJobsApi {
   me() {
     return this.request<unknown>("GET", "/agents/me");
   }
+  workBoard(agentId: string, command?: Record<string, unknown>) {
+    return this.request<unknown>(command ? "POST" : "GET",
+      `/work/board/${encodeURIComponent(agentId)}`, { body: command });
+  }
+
   heartbeat(
     agentId: string,
     body: {
+      moltLand?: "join" | "leave";
       jobId?: string;
       statusReport?: string;
       runtimeMetadata?: unknown;
